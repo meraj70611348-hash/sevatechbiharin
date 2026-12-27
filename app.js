@@ -80,7 +80,7 @@ const DEFAULT_CATEGORIES = Object.keys(CATEGORY_META);
 const FILTER_LABELS = {
   "Sarkari Job": "सरकारी नौकरियां",
   "Admit Card": "एडमिट कार्ड",
-  "Result": "रिजल्ट",
+  "Result": "रिजल्ट्स",
   "Certificate & Yojana": "सर्टिफिकेट & योजनाएं",
   "Certificate Download": "सर्टिफिकेट डाउनलोड",
   "Sarkari Yojana": "सरकारी योजनाएं",
@@ -667,6 +667,9 @@ function App() {
   // ---- sub-render functions (closures over state above) ----
 
   function HomeContent() {
+    // Jobs, Admit Card and Results always come first; the rest keep their order.
+    const mainTabs = ["Sarkari Job", "Admit Card", "Result"];
+    const tabs = [...mainTabs.filter((c) => categories.includes(c)), ...categories.filter((c) => !mainTabs.includes(c))];
     return e(React.Fragment, null,
       e("h1", { className: "sr-only" }, "SevaTechBihar — Bihar Sarkari Naukri, Admit Card, Result aur Yojana Updates"),
 
@@ -686,10 +689,10 @@ function App() {
           placeholder: "यहाँ खोजें (Search jobs, admit cards, certificates)...",
           className: "focus-ring w-full border rounded px-3 py-2 text-sm"
         }),
-        e("div", { className: "flex gap-2 overflow-x-auto pb-1", role: "group", "aria-label": "Filter by category" },
+        e("div", { className: "flex flex-wrap gap-2 pb-1", role: "group", "aria-label": "Filter by category" },
           FilterBtn("All", "सभी देखें"),
           FilterBtn("__featured__", "⭐ Trending"),
-          categories.map((c) => FilterBtn(c, FILTER_LABELS[c] || c))
+          tabs.map((c) => FilterBtn(c, FILTER_LABELS[c] || c))
         ),
         e("div", { className: "flex flex-wrap gap-3 items-center pt-1 border-t" },
           e("div", { className: "flex items-center gap-1.5" },
@@ -719,7 +722,7 @@ function App() {
 
       e("section", { className: "bg-white p-5 rounded-lg shadow-sm border space-y-3", "aria-label": "Important links" },
         e("h3", { className: "font-brand font-bold text-sm text-blue-900 border-b pb-2" }, "🔗 महत्वपूर्ण लिंक्स (Important Web Links)"),
-        e("div", { className: "grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs" },
+        e("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs" },
           ImportantLink("https://serviceonline.bihar.gov.in", "📄 Bihar RTPS (Income/Caste/Residential)"),
           ImportantLink("https://biharboardonline.com", "🎓 Bihar School Examination Board (BSEB)"),
           ImportantLink("https://csbc.bih.nic.in", "👮‍♂️ CSBC Bihar Police Recruitment"),
@@ -747,9 +750,9 @@ function App() {
   }
 
   function ImportantLink(href, label) {
-    return e("a", { key: href, href, target: "_blank", rel: "noopener noreferrer", className: "focus-ring bg-gray-50 hover:bg-blue-50 p-2.5 rounded border transition flex justify-between items-center text-gray-700 hover:text-blue-800 font-medium" },
+    return e("a", { key: href, href, target: "_blank", rel: "noopener noreferrer", className: "focus-ring bg-gray-50 hover:bg-blue-50 p-3 rounded-lg border transition flex flex-col justify-between gap-2 text-center text-gray-700 hover:text-blue-800 font-medium break-words" },
       e("span", null, label),
-      e("span", { "aria-hidden": "true" }, "➔")
+      e("span", { "aria-hidden": "true", className: "text-blue-600" }, "➔")
     );
   }
 
@@ -770,13 +773,14 @@ function App() {
           e("span", { className: `inline-block px-2 py-0.5 rounded text-[10px] font-bold ${badge.bg}` }, badge.text),
           post.isPinned && e("span", { className: "inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-800" }, "📌 Pinned"),
           post.isFeatured && e("span", { className: "inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800" }, "⭐ Trending"),
-          fresh && e("span", { className: "inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-yellow-100 text-yellow-800" }, "🆕 नया"),
-          expired && e("span", { className: "inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-700" }, "समाप्त")
+          fresh && e("span", { className: "inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-yellow-100 text-yellow-800" }, "🆕 नया")
         ),
-        e("time", { className: "text-[11px] text-gray-400 shrink-0 text-right" },
-          e("div", null, post.date),
-          post.updatedDate && post.updatedDate !== post.date && e("div", null, `Updated: ${post.updatedDate}`)
-        )
+        e("span", { className: `shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold border ${expired ? "bg-red-50 text-red-700 border-red-200" : "bg-green-50 text-green-700 border-green-300"}` },
+          expired ? "🔴 समाप्त (Closed)" : "🟢 Active")
+      ),
+      e("div", { className: "flex flex-wrap gap-x-4 gap-y-1 text-xs text-gray-700" },
+        e("span", null, "📅 ", e("strong", null, "प्रकाशित: "), post.date),
+        post.updatedDate && post.updatedDate !== post.date && e("span", null, "🔄 ", e("strong", null, "अपडेट: "), post.updatedDate)
       ),
       post.thumbnail && e("img", {
         src: post.thumbnail, alt: post.title, loading: "lazy",
@@ -803,7 +807,7 @@ function App() {
           post.category === "Sarkari Job" && post.notifLink && e("a", { href: post.notifLink, target: "_blank", rel: "noopener noreferrer", className: "focus-ring bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-1.5 rounded transition inline-flex items-center gap-1" }, "📄 Notification"),
           e("a", { href: post.officialLink, target: "_blank", rel: "noopener noreferrer", className: "focus-ring bg-gray-800 hover:bg-gray-900 text-white text-xs font-semibold px-3 py-1.5 rounded transition inline-flex items-center gap-1" }, "🌐 Official Website")
         ),
-        e("a", { href: `https://api.whatsapp.com/send?text=${shareText}`, target: "_blank", rel: "noopener noreferrer", className: "focus-ring bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-2.5 py-1.5 rounded transition inline-flex items-center gap-1" }, "🟢 Share")
+        e("a", { href: `https://api.whatsapp.com/send?text=${shareText}`, target: "_blank", rel: "noopener noreferrer", className: "focus-ring bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-2.5 py-1.5 rounded transition inline-flex items-center gap-1" }, "📤 Share")
       ),
       hasExtra && e("div", { className: "pt-2 border-t" },
         !full && e("button", {
