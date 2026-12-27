@@ -1,5 +1,5 @@
 const e = React.createElement;
-const { useState, useEffect } = React;
+const { useState, useEffect, useRef } = React;
 
 const db = firebase.firestore();
 
@@ -41,7 +41,9 @@ function isExpired(post) {
 
 function isNewPost(post) {
   let ref = null;
-  if (post.createdAt && typeof post.createdAt.toDate === "function") {
+  if (post.publishAt && typeof post.publishAt.toDate === "function") {
+    ref = post.publishAt.toDate();
+  } else if (post.createdAt && typeof post.createdAt.toDate === "function") {
     ref = post.createdAt.toDate();
   } else {
     ref = parseDateSafe(post.date);
@@ -71,6 +73,195 @@ const DEFAULT_HOW_TO_APPLY = [
   "आवेदन की स्थिति ऑनलाइन जांचते रहें।"
 ].join("\n");
 
+// ---- Dynamic categories ----
+// Saved in Firestore at settings/categories. Until the admin changes the list,
+// these built-in names are used.
+const DEFAULT_CATEGORIES = Object.keys(CATEGORY_META);
+const FILTER_LABELS = {
+  "Sarkari Job": "सरकारी नौकरियां",
+  "Admit Card": "एडमिट कार्ड",
+  "Result": "रिजल्ट",
+  "Certificate & Yojana": "सर्टिफिकेट & योजनाएं",
+  "Certificate Download": "सर्टिफिकेट डाउनलोड",
+  "Sarkari Yojana": "सरकारी योजनाएं",
+  "Scholarship": "स्कॉलरशिप",
+  "Education": "एजुकेशन"
+};
+
+// ---- Dates / scheduling ----
+function toMillis(ts) {
+  return ts && typeof ts.toMillis === "function" ? ts.toMillis() : 0;
+}
+
+// When the post went (or will go) live. A just-added post whose server
+// timestamp has not arrived yet counts as "now".
+function publishTime(post) {
+  return toMillis(post.publishAt) || toMillis(post.createdAt) || Date.now();
+}
+
+function isScheduled(post, now) {
+  return toMillis(post.publishAt) > now;
+}
+
+function formatDate(d) {
+  return d.toLocaleDateString("en-GB", { day: "2-digit", month: "long", year: "numeric" });
+}
+
+// Value for <input type="datetime-local"> in the admin's own time zone.
+function toLocalInput(ms) {
+  const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60000);
+  return d.toISOString().slice(0, 16);
+}
+
+// ---- Thumbnail ----
+// The image is shrunk in the browser and stored inside the post document, so
+// no Firebase Storage (paid plan) is needed. Every visitor downloads all posts,
+// therefore the size is kept small.
+const MAX_THUMB_CHARS = 40000; // about 30 KB
+
+function compressImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      let width = Math.min(800, img.width);
+      let quality = 0.82;
+      const canvas = document.createElement("canvas");
+      for (let attempt = 0; attempt < 12; attempt++) {
+        canvas.width = Math.max(1, Math.round(width));
+        canvas.height = Math.max(1, Math.round(img.height * width / img.width));
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff"; // transparent PNGs would turn black in JPEG
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const data = canvas.toDataURL("image/jpeg", quality);
+        if (data.length <= MAX_THUMB_CHARS) return resolve(data);
+        if (quality > 0.55) quality -= 0.1; else width *= 0.8;
+      }
+      reject(new Error("too large"));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("bad image")); };
+    img.src = url;
+  });
+}
+
+// ---- Rich text ("How to Apply") ----
+const ALLOWED_TAGS = ["P", "DIV", "BR", "B", "STRONG", "I", "EM", "U", "OL", "UL", "LI", "A"];
+
+function escapeHtml(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+// Keeps only simple formatting tags and safe links. Used both when saving and
+// when showing, so scripts can never reach a visitor's page.
+function sanitizeHtml(html) {
+  const doc = new DOMParser().parseFromString(html || "", "text/html");
+  const walk = (node) => Array.from(node.childNodes).map((child) => {
+    if (child.nodeType === 3) return escapeHtml(child.textContent);
+    if (child.nodeType !== 1) return "";
+    const tag = child.tagName.toUpperCase();
+    if (["SCRIPT", "STYLE", "IFRAME", "OBJECT", "TEMPLATE"].includes(tag)) return "";
+    const inner = walk(child);
+    if (!ALLOWED_TAGS.includes(tag)) return inner;
+    const name = tag.toLowerCase();
+    if (tag === "BR") return "<br>";
+    if (tag === "A") {
+      const href = (child.getAttribute("href") || "").trim();
+      if (!/^(https?:|mailto:|tel:)/i.test(href)) return inner;
+      return `<a href="${escapeHtml(href).replace(/"/g, "&quot;")}" target="_blank" rel="noopener noreferrer">${inner}</a>`;
+    }
+    return `<${name}>${inner}</${name}>`;
+  }).join("");
+  return walk(doc.body);
+}
+
+// Plain-text lines of the rich text (also saved, so older copies of the site
+// still show the steps).
+function htmlToLines(html) {
+  const spaced = (html || "").replace(/<br\s*\/?>|<\/(p|div|li)>|<(ol|ul)>/gi, "$&\n");
+  const doc = new DOMParser().parseFromString(spaced, "text/html");
+  return linesToArray(doc.body.textContent || "");
+}
+
+function linesToHtml(lines) {
+  return lines && lines.length
+    ? "<ol>" + lines.map((l) => "<li>" + escapeHtml(l) + "</li>").join("") + "</ol>"
+    : "";
+}
+
+function RichTextEditor({ value, onChange, labelId }) {
+  const ref = useRef(null);
+
+  // Only rewrite the box when the value changed from outside (edit / reset),
+  // otherwise the cursor would jump while typing.
+  useEffect(() => {
+    if (ref.current && ref.current.innerHTML !== value) ref.current.innerHTML = value;
+  }, [value]);
+
+  const emit = () => onChange(ref.current.innerHTML);
+  const run = (command, arg) => {
+    ref.current.focus();
+    document.execCommand(command, false, arg);
+    emit();
+  };
+  const addLink = () => {
+    const url = prompt("लिंक का पता लिखें (पहले text select करें):", "https://");
+    if (url && /^https?:\/\//i.test(url)) run("createLink", url);
+  };
+  const button = (label, title, action) => e("button", {
+    key: title, type: "button", title, "aria-label": title,
+    onMouseDown: (ev) => ev.preventDefault(), // keep the text selection
+    onClick: action,
+    className: "focus-ring border rounded px-2 py-1 text-xs font-semibold bg-gray-50 hover:bg-blue-50"
+  }, label);
+
+  return e("div", { className: "mt-1 border rounded bg-white" },
+    e("div", { className: "flex flex-wrap gap-1 p-1 border-b", role: "toolbar" },
+      button(e("b", null, "B"), "Bold", () => run("bold")),
+      button(e("i", null, "I"), "Italic", () => run("italic")),
+      button(e("u", null, "U"), "Underline", () => run("underline")),
+      button("1. List", "Numbered list", () => run("insertOrderedList")),
+      button("• List", "Bullet list", () => run("insertUnorderedList")),
+      button("🔗 Link", "Add link", addLink),
+      button("✕ Format", "Remove formatting", () => run("removeFormat"))
+    ),
+    e("div", {
+      ref, id: "steps", contentEditable: true, suppressContentEditableWarning: true,
+      role: "textbox", "aria-multiline": true, "aria-labelledby": labelId,
+      onInput: emit,
+      onPaste: (ev) => { // paste as plain text, not another website's styling
+        ev.preventDefault();
+        document.execCommand("insertText", false, ev.clipboardData.getData("text/plain"));
+      },
+      className: "focus-ring rich p-2 text-sm min-h-[140px] max-h-72 overflow-y-auto"
+    })
+  );
+}
+
+// ---- Per-post URL and SEO tags ----
+function postIdFromUrl() {
+  return new URLSearchParams(window.location.search).get("post");
+}
+
+const SITE_URL = "https://sevatechbihar.in/";
+const HOME_DESCRIPTION = (document.querySelector('meta[name="description"]') || {}).content || "";
+
+function setSeo(title, description, url) {
+  document.title = title;
+  const set = (selector, attr, value) => {
+    const el = document.querySelector(selector);
+    if (el) el.setAttribute(attr, value);
+  };
+  set('meta[name="description"]', "content", description);
+  set('meta[property="og:title"]', "content", title);
+  set('meta[property="og:description"]', "content", description);
+  set('meta[property="og:url"]', "content", url);
+  set('meta[name="twitter:title"]', "content", title);
+  set('meta[name="twitter:description"]', "content", description);
+  set('link[rel="canonical"]', "href", url);
+}
+
 function App() {
   const [posts, setPosts] = useState([]);
   const [postsLoading, setPostsLoading] = useState(true);
@@ -78,7 +269,8 @@ function App() {
   const [search, setSearch] = useState("");
   const [qualFilter, setQualFilter] = useState("All");
   const [hideExpired, setHideExpired] = useState(false);
-  const [view, setView] = useState("home"); // home | admin | about | disclaimer | privacy | terms | copyright | faq
+  const [openPostId, setOpenPostId] = useState(postIdFromUrl); // post shown on its own page
+  const [view, setView] = useState(() => postIdFromUrl() ? "post" : "home"); // post | home | admin | about | disclaimer | privacy | terms | copyright | faq
   const [menuOpen, setMenuOpen] = useState(false);
   const [expandedId, setExpandedId] = useState(null); // which post's "documents/how to apply" is open
 
@@ -97,7 +289,15 @@ function App() {
   const [newNotif, setNewNotif] = useState("");
   const [newOfficial, setNewOfficial] = useState("");
   const [newDocs, setNewDocs] = useState("");
-  const [newSteps, setNewSteps] = useState(DEFAULT_HOW_TO_APPLY);
+  const [newSteps, setNewSteps] = useState(() => linesToHtml(linesToArray(DEFAULT_HOW_TO_APPLY)));
+  const [newThumb, setNewThumb] = useState("");
+  const [thumbBusy, setThumbBusy] = useState(false);
+  const [newMetaTitle, setNewMetaTitle] = useState("");
+  const [newMetaDesc, setNewMetaDesc] = useState("");
+  const [newSchedule, setNewSchedule] = useState(""); // datetime-local text, "" = publish now
+  const [categories, setCategories] = useState(DEFAULT_CATEGORIES);
+  const [categoryName, setCategoryName] = useState("");
+  const [, setTick] = useState(0); // forces a re-render for scheduled posts
   const [newFeatured, setNewFeatured] = useState(false);
   const [newDraft, setNewDraft] = useState(false);
   const [newPinned, setNewPinned] = useState(false);
@@ -126,15 +326,70 @@ function App() {
   }, []);
 
   useEffect(() => {
-    document.title = filter === "All"
-      ? "SevaTechBihar — सरकारी नौकरी, एडमिट कार्ड, रिजल्ट और योजनाएं"
-      : `${filter} — SevaTechBihar`;
-  }, [filter]);
+    const unsubscribe = db.collection("settings").doc("categories")
+      .onSnapshot((doc) => {
+        const list = doc.exists ? doc.data().list : null;
+        setCategories(Array.isArray(list) && list.length ? list : DEFAULT_CATEGORIES);
+      }, () => {});
+    return unsubscribe;
+  }, []);
 
-  const qualOptions = Array.from(new Set(posts.map((p) => p.qualification).filter(Boolean)));
+  // Keep the selected category valid if it gets deleted.
+  useEffect(() => {
+    if (!editingId && !categories.includes(newCat)) setNewCat(categories[0]);
+  }, [categories, newCat, editingId]);
 
-  const sortedPosts = [...posts]
-    .filter((post) => !post.isDraft)
+  // Re-check the clock so scheduled posts appear without a page reload.
+  useEffect(() => {
+    const timer = setInterval(() => setTick((t) => t + 1), 15000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Browser back / forward between post pages and the home page.
+  useEffect(() => {
+    const onPop = () => {
+      const id = postIdFromUrl();
+      setOpenPostId(id);
+      setView(id ? "post" : "home");
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  // Leaving a post page (menu, footer) must also clean the address bar.
+  useEffect(() => {
+    if (view !== "post" && postIdFromUrl()) window.history.pushState(null, "", window.location.pathname);
+  }, [view]);
+
+  // Posts visitors may see: not a draft, and its scheduled time has passed.
+  const clock = Date.now();
+  const livePosts = posts
+    .filter((post) => !post.isDraft && !isScheduled(post, clock))
+    .sort((a, b) => publishTime(b) - publishTime(a));
+  const openPost = view === "post" ? livePosts.find((p) => p.id === openPostId) : null;
+
+  useEffect(() => {
+    if (openPost) {
+      setSeo(
+        openPost.metaTitle || `${openPost.title} — SevaTechBihar`,
+        openPost.metaDescription || openPost.description || openPost.title,
+        `${SITE_URL}?post=${openPost.id}`
+      );
+    } else {
+      setSeo(
+        filter === "All" || filter === "__featured__"
+          ? "SevaTechBihar — सरकारी नौकरी, एडमिट कार्ड, रिजल्ट और योजनाएं"
+          : `${filter} — SevaTechBihar`,
+        HOME_DESCRIPTION,
+        SITE_URL
+      );
+    }
+  }, [filter, openPost && openPost.id, openPost && openPost.title, openPost && openPost.description,
+      openPost && openPost.metaTitle, openPost && openPost.metaDescription]);
+
+  const qualOptions = Array.from(new Set(livePosts.map((p) => p.qualification).filter(Boolean)));
+
+  const sortedPosts = [...livePosts]
     .sort((a, b) => (b.isPinned ? 1 : 0) - (a.isPinned ? 1 : 0));
 
   const filteredPosts = sortedPosts.filter((post) => {
@@ -162,7 +417,8 @@ function App() {
   const resetForm = () => {
     setNewTitle(""); setNewDesc(""); setNewQual(""); setNewDate("");
     setNewApply(""); setNewNotif(""); setNewOfficial("");
-    setNewDocs(""); setNewSteps(DEFAULT_HOW_TO_APPLY);
+    setNewDocs(""); setNewSteps(linesToHtml(linesToArray(DEFAULT_HOW_TO_APPLY)));
+    setNewThumb(""); setNewMetaTitle(""); setNewMetaDesc(""); setNewSchedule("");
     setNewFeatured(false); setNewDraft(false); setNewPinned(false);
     setEditingId(null);
   };
@@ -174,6 +430,23 @@ function App() {
       return;
     }
     const defaultDate = ALWAYS_AVAILABLE_CATEGORIES.includes(newCat) ? "Available 24/7" : "As per rules";
+    if (thumbBusy) {
+      alert("थंबनेल तैयार हो रहा है, एक पल रुकें।");
+      return;
+    }
+    const stepsHtml = sanitizeHtml(newSteps);
+    const stepLines = htmlToLines(stepsHtml);
+    const scheduledMs = newSchedule ? new Date(newSchedule).getTime() : 0;
+    const oldPost = editingId ? posts.find((p) => p.id === editingId) : null;
+    let publishAt = scheduledMs ? firebase.firestore.Timestamp.fromMillis(scheduledMs) : null;
+    // Time left untouched while editing: keep the stored value (the input drops seconds).
+    if (oldPost && oldPost.publishAt && newSchedule === toLocalInput(toMillis(oldPost.publishAt))) {
+      publishAt = oldPost.publishAt;
+    }
+    // Schedule removed from a still-waiting post: publish it now.
+    if (!publishAt && oldPost && isScheduled(oldPost, Date.now())) {
+      publishAt = firebase.firestore.Timestamp.fromMillis(Date.now());
+    }
     const baseData = {
       title: newTitle,
       description: newDesc.trim(),
@@ -184,7 +457,12 @@ function App() {
       notifLink: newCat === "Sarkari Job" ? (newNotif.trim() || "#") : null,
       officialLink: newOfficial.trim() || "#",
       requiredDocuments: linesToArray(newDocs),
-      howToApply: linesToArray(newSteps),
+      howToApply: stepLines,
+      howToApplyHtml: stepLines.length ? stepsHtml : "",
+      thumbnail: newThumb,
+      metaTitle: newMetaTitle.trim(),
+      metaDescription: newMetaDesc.trim(),
+      publishAt: publishAt,
       isFeatured: newFeatured,
       isDraft: newDraft,
       isPinned: newPinned
@@ -195,7 +473,10 @@ function App() {
       // stamp a fresh "updatedDate" so readers can see it was revised.
       db.collection("posts").doc(editingId).update({
         ...baseData,
-        updatedDate: new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "long", year: "numeric" })
+        // If the publish time changed, the shown date follows it.
+        ...(toMillis(publishAt) !== toMillis(oldPost && oldPost.publishAt)
+          ? { date: formatDate(new Date(toMillis(publishAt))), updatedDate: null }
+          : { updatedDate: formatDate(new Date()) })
       })
         .then(resetForm)
         .catch(() => alert("अपडेट करने में समस्या हुई, दोबारा कोशिश करें।"))
@@ -203,7 +484,7 @@ function App() {
     } else {
       db.collection("posts").add({
         ...baseData,
-        date: new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "long", year: "numeric" }),
+        date: formatDate(new Date(scheduledMs || Date.now())),
         createdAt: firebase.firestore.FieldValue.serverTimestamp()
       })
         .then(resetForm)
@@ -225,7 +506,12 @@ function App() {
     setNewNotif(post.notifLink && post.notifLink !== "#" ? post.notifLink : "");
     setNewOfficial(post.officialLink === "#" ? "" : (post.officialLink || ""));
     setNewDocs((post.requiredDocuments || []).join("\n"));
-    setNewSteps((post.howToApply && post.howToApply.length > 0) ? post.howToApply.join("\n") : DEFAULT_HOW_TO_APPLY);
+    setNewSteps(sanitizeHtml(post.howToApplyHtml) || linesToHtml(
+      post.howToApply && post.howToApply.length > 0 ? post.howToApply : linesToArray(DEFAULT_HOW_TO_APPLY)));
+    setNewThumb(post.thumbnail || "");
+    setNewMetaTitle(post.metaTitle || "");
+    setNewMetaDesc(post.metaDescription || "");
+    setNewSchedule(post.publishAt ? toLocalInput(toMillis(post.publishAt)) : "");
     setNewFeatured(!!post.isFeatured);
     setNewDraft(!!post.isDraft);
     setNewPinned(!!post.isPinned);
@@ -238,6 +524,54 @@ function App() {
   };
 
   const goHome = () => { setView("home"); setMenuOpen(false); };
+
+  const showPost = (id) => {
+    window.history.pushState(null, "", `?post=${encodeURIComponent(id)}`);
+    setOpenPostId(id);
+    setView("post");
+    setMenuOpen(false);
+    window.scrollTo(0, 0);
+  };
+
+  const handleThumb = (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    ev.target.value = ""; // allow picking the same file again
+    if (!file) return;
+    setThumbBusy(true);
+    compressImage(file)
+      .then(setNewThumb)
+      .catch(() => alert("यह इमेज पढ़ी नहीं जा सकी। JPG या PNG चुनें।"))
+      .finally(() => setThumbBusy(false));
+  };
+
+  const saveCategories = (list) => db.collection("settings").doc("categories").set({ list })
+    .catch(() => alert("कैटेगरी सेव नहीं हुई। Firestore Rules में 'settings' की अनुमति जाँचें।"));
+
+  const addCategory = () => {
+    const name = categoryName.trim();
+    if (!name) return;
+    if (name === "All" || name === "__featured__" || categories.some((c) => c.toLowerCase() === name.toLowerCase())) {
+      alert("यह कैटेगरी पहले से है या यह नाम नहीं रख सकते।");
+      return;
+    }
+    saveCategories([...categories, name]).then(() => setCategoryName(""));
+  };
+
+  const deleteCategory = (name) => {
+    const used = posts.filter((p) => p.category === name).length;
+    if (used > 0) {
+      alert(`"${name}" में ${used} पोस्ट हैं। पहले उन्हें Edit करके दूसरी कैटेगरी में डालें या डिलीट करें।`);
+      return;
+    }
+    if (categories.length === 1) {
+      alert("कम से कम एक कैटेगरी होनी चाहिए।");
+      return;
+    }
+    if (confirm(`"${name}" कैटेगरी हटाएं?`)) {
+      saveCategories(categories.filter((c) => c !== name));
+      if (filter === name) setFilter("All");
+    }
+  };
 
   return e("div", { className: "min-h-screen flex flex-col justify-between" },
     // Header
@@ -290,6 +624,7 @@ function App() {
     ),
 
     e("main", { className: "max-w-4xl mx-auto px-4 py-6 flex-1 w-full space-y-6" },
+      view === "post" ? PostPage() :
       view === "admin" ? AdminPanel() :
       view === "about" ? InfoPage("ℹ️ About Us — SevaTechBihar के बारे में", ABOUT_TEXT) :
       view === "disclaimer" ? InfoPage("⚠️ Disclaimer", DISCLAIMER_TEXT) :
@@ -354,14 +689,7 @@ function App() {
         e("div", { className: "flex gap-2 overflow-x-auto pb-1", role: "group", "aria-label": "Filter by category" },
           FilterBtn("All", "सभी देखें"),
           FilterBtn("__featured__", "⭐ Trending"),
-          FilterBtn("Sarkari Job", "सरकारी नौकरियां"),
-          FilterBtn("Admit Card", "एडमिट कार्ड"),
-          FilterBtn("Result", "रिजल्ट"),
-          FilterBtn("Certificate & Yojana", "सर्टिफिकेट & योजनाएं"),
-          FilterBtn("Certificate Download", "सर्टिफिकेट डाउनलोड"),
-          FilterBtn("Sarkari Yojana", "सरकारी योजनाएं"),
-          FilterBtn("Scholarship", "स्कॉलरशिप"),
-          FilterBtn("Education", "एजुकेशन")
+          categories.map((c) => FilterBtn(c, FILTER_LABELS[c] || c))
         ),
         e("div", { className: "flex flex-wrap gap-3 items-center pt-1 border-t" },
           e("div", { className: "flex items-center gap-1.5" },
@@ -401,6 +729,15 @@ function App() {
     );
   }
 
+  function PostPage() {
+    return e("div", { className: "space-y-3" },
+      e("button", { onClick: goHome, className: "focus-ring text-sm font-semibold text-blue-700 hover:underline" }, "← सभी पोस्ट देखें"),
+      openPost ? PostCard(openPost, true) :
+        e("div", { className: "bg-white p-6 text-center text-gray-500 text-sm rounded border" },
+          postsLoading ? "लोड हो रहा है..." : "यह पोस्ट उपलब्ध नहीं है।")
+    );
+  }
+
   function FilterBtn(value, label) {
     return e("button", {
       key: value,
@@ -416,15 +753,16 @@ function App() {
     );
   }
 
-  function PostCard(post) {
+  function PostCard(post, full) {
     const badge = getCategoryBadge(post.category);
     const expired = isExpired(post);
     const fresh = isNewPost(post);
-    const shareText = encodeURIComponent(`*${post.title}*\nयोग्यता: ${post.qualification}\nअंतिम तिथि: ${post.lastDate}\n\nपूरी जानकारी और ऑनलाइन आवेदन के लिए क्लिक करें:\nhttps://sevatechbihar.in`);
+    const shareText = encodeURIComponent(`*${post.title}*\nयोग्यता: ${post.qualification}\nअंतिम तिथि: ${post.lastDate}\n\nपूरी जानकारी और ऑनलाइन आवेदन के लिए क्लिक करें:\n${SITE_URL}?post=${post.id}`);
     const docs = post.requiredDocuments || [];
     const steps = post.howToApply || [];
-    const hasExtra = docs.length > 0 || steps.length > 0;
-    const isOpen = expandedId === post.id;
+    const stepsHtml = sanitizeHtml(post.howToApplyHtml) || linesToHtml(steps);
+    const hasExtra = docs.length > 0 || !!stepsHtml;
+    const isOpen = full || expandedId === post.id;
 
     return e("article", { key: post.id, className: "bg-white p-4 rounded-lg shadow-sm border hover:border-blue-300 transition space-y-3" },
       e("div", { className: "flex justify-between items-start gap-2" },
@@ -440,7 +778,20 @@ function App() {
           post.updatedDate && post.updatedDate !== post.date && e("div", null, `Updated: ${post.updatedDate}`)
         )
       ),
-      e("h2", { className: "font-brand font-bold text-base sm:text-lg text-blue-900 leading-snug" }, post.title),
+      post.thumbnail && e("img", {
+        src: post.thumbnail, alt: post.title, loading: "lazy",
+        className: `w-full rounded border object-contain bg-gray-50 ${full ? "max-h-96" : "max-h-56"}`
+      }),
+      e(full ? "h1" : "h2", { className: "font-brand font-bold text-base sm:text-lg text-blue-900 leading-snug" },
+        e("a", {
+          href: `?post=${post.id}`, className: "focus-ring hover:underline",
+          onClick: (ev) => {
+            if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return; // open in new tab
+            ev.preventDefault();
+            showPost(post.id);
+          }
+        }, post.title)
+      ),
       post.description && e("p", { className: "text-xs text-gray-600 leading-relaxed" }, post.description),
       e("div", { className: "text-xs text-gray-600 flex flex-wrap gap-x-4 gap-y-1 pt-1" },
         e("span", null, e("strong", null, " योग्यता: "), post.qualification),
@@ -455,7 +806,7 @@ function App() {
         e("a", { href: `https://api.whatsapp.com/send?text=${shareText}`, target: "_blank", rel: "noopener noreferrer", className: "focus-ring bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-2.5 py-1.5 rounded transition inline-flex items-center gap-1" }, "🟢 Share")
       ),
       hasExtra && e("div", { className: "pt-2 border-t" },
-        e("button", {
+        !full && e("button", {
           onClick: () => setExpandedId(isOpen ? null : post.id),
           className: "focus-ring text-xs font-semibold text-blue-700 hover:underline"
         }, isOpen ? "▲ दस्तावेज़ व आवेदन प्रक्रिया छुपाएं" : "▼ आवश्यक दस्तावेज़ व आवेदन प्रक्रिया देखें"),
@@ -466,11 +817,9 @@ function App() {
               docs.map((doc, i) => e("li", { key: i }, doc))
             )
           ),
-          steps.length > 0 && e("div", null,
+          stepsHtml && e("div", null,
             e("p", { className: "font-bold text-gray-800 mb-1" }, "📝 आवेदन कैसे करें / How to Apply"),
-            e("ol", { className: "list-decimal list-inside space-y-0.5" },
-              steps.map((step, i) => e("li", { key: i }, step))
-            )
+            e("div", { className: "rich", dangerouslySetInnerHTML: { __html: stepsHtml } })
           )
         )
       )
@@ -478,7 +827,7 @@ function App() {
   }
 
   function RelatedSection() {
-    const others = posts.filter((p) => !filteredPosts.some((f) => f.id === p.id)).slice(0, 3);
+    const others = livePosts.filter((p) => !filteredPosts.some((f) => f.id === p.id)).slice(0, 3);
     if (others.length === 0) return null;
     return e("section", { className: "bg-blue-50/60 p-4 rounded-lg border space-y-2", "aria-label": "Related updates" },
       e("h3", { className: "font-brand font-bold text-sm text-blue-900" }, "📌 ये भी देखें"),
@@ -514,19 +863,33 @@ function App() {
           e("span", { className: "text-xs font-semibold text-green-700" }, "✓ Logged in as Admin"),
           e("button", { onClick: handleLogout, className: "focus-ring text-xs text-red-600 font-semibold underline" }, "Logout")
         ),
+        e("div", { className: "space-y-2 bg-gray-50 p-4 rounded border" },
+          e("h3", { className: "font-bold text-sm text-blue-900" }, "🗂️ कैटेगरीज"),
+          e("div", { className: "flex flex-wrap gap-1.5" },
+            categories.map((c) => e("span", { key: c, className: "inline-flex items-center gap-1 bg-white border rounded-full pl-2.5 pr-1 py-0.5 text-xs font-medium" },
+              c,
+              e("button", { type: "button", onClick: () => deleteCategory(c), title: `${c} हटाएं`, "aria-label": `${c} हटाएं`, className: "focus-ring text-red-600 font-bold px-1" }, "✕")
+            ))
+          ),
+          e("div", { className: "flex gap-2" },
+            e("input", {
+              id: "new-category", type: "text", value: categoryName, maxLength: 40,
+              onChange: (ev) => setCategoryName(ev.target.value),
+              onKeyDown: (ev) => { if (ev.key === "Enter") { ev.preventDefault(); addCategory(); } },
+              placeholder: "नई कैटेगरी का नाम", "aria-label": "नई कैटेगरी का नाम",
+              className: "focus-ring flex-1 min-w-0 border p-2 rounded text-sm bg-white"
+            }),
+            e("button", { type: "button", onClick: addCategory, className: "focus-ring bg-blue-600 hover:bg-blue-700 text-white px-3 rounded text-sm font-semibold" }, "+ जोड़ें")
+          )
+        ),
         e("form", { onSubmit: handleAddPost, className: "space-y-3 bg-blue-50/50 p-4 rounded border" },
           e("h3", { className: "font-bold text-sm text-blue-900" }, editingId ? "✏️ पोस्ट Edit करें" : "+ नया पोस्ट जोड़ें"),
           e("div", null,
             e("label", { htmlFor: "cat", className: "text-xs font-semibold text-gray-700" }, "Category"),
             e("select", { id: "cat", value: newCat, onChange: (ev) => setNewCat(ev.target.value), className: "focus-ring w-full border p-2 rounded text-sm mt-1 bg-white" },
-              e("option", { value: "Sarkari Job" }, "Sarkari Job (3 लिंक्स)"),
-              e("option", { value: "Certificate & Yojana" }, "Certificate & Yojana (2 लिंक्स)"),
-              e("option", { value: "Admit Card" }, "Admit Card (2 लिंक्स)"),
-              e("option", { value: "Result" }, "Result (2 लिंक्स)"),
-              e("option", { value: "Certificate Download" }, "Certificate Download (2 लिंक्स)"),
-              e("option", { value: "Sarkari Yojana" }, "Sarkari Yojana (2 लिंक्स)"),
-              e("option", { value: "Scholarship" }, "Scholarship (2 लिंक्स)"),
-              e("option", { value: "Education" }, "Education (2 लिंक्स)")
+              // An old post may carry a category that was removed since.
+              (categories.includes(newCat) ? categories : [...categories, newCat]).map((c) =>
+                e("option", { key: c, value: c }, `${c} (${c === "Sarkari Job" ? 3 : 2} लिंक्स)`))
             )
           ),
           e("div", null,
@@ -536,6 +899,15 @@ function App() {
           e("div", null,
             e("label", { htmlFor: "desc", className: "text-xs font-semibold text-gray-700" }, "Short Description (छोटा विवरण — optional)"),
             e("textarea", { id: "desc", rows: 2, value: newDesc, onChange: (ev) => setNewDesc(ev.target.value), placeholder: "1-2 लाइन में संक्षिप्त जानकारी...", className: "focus-ring w-full border p-2 rounded text-sm mt-1 bg-white" })
+          ),
+          e("div", null,
+            e("label", { htmlFor: "thumb", className: "text-xs font-semibold text-gray-700" }, "🖼️ थंबनेल / Image (optional)"),
+            e("input", { id: "thumb", type: "file", accept: "image/*", onChange: handleThumb, className: "focus-ring w-full border p-2 rounded text-xs mt-1 bg-white" }),
+            thumbBusy && e("p", { className: "text-xs text-gray-500 mt-1" }, "इमेज तैयार हो रही है..."),
+            newThumb && e("div", { className: "mt-2 flex items-end gap-2" },
+              e("img", { src: newThumb, alt: "Thumbnail preview", className: "max-h-28 max-w-[70%] rounded border" }),
+              e("button", { type: "button", onClick: () => setNewThumb(""), className: "focus-ring text-xs text-red-600 font-semibold underline" }, "हटाएं")
+            )
           ),
           e("div", { className: "grid grid-cols-2 gap-2" },
             e("div", null,
@@ -568,11 +940,26 @@ function App() {
             })
           ),
           e("div", null,
-            e("label", { htmlFor: "steps", className: "text-xs font-semibold text-gray-700" }, "📝 आवेदन कैसे करें / How to Apply (पहले से भरा है, चाहें तो बदल सकते हैं)"),
-            e("textarea", {
-              id: "steps", rows: 7, value: newSteps, onChange: (ev) => setNewSteps(ev.target.value),
-              className: "focus-ring w-full border p-2 rounded text-sm mt-1 bg-white"
-            })
+            e("p", { id: "steps-label", className: "text-xs font-semibold text-gray-700" }, "📝 आवेदन कैसे करें / How to Apply (पहले से भरा है, चाहें तो बदल सकते हैं)"),
+            e(RichTextEditor, { value: newSteps, onChange: setNewSteps, labelId: "steps-label" })
+          ),
+          e("fieldset", { className: "border rounded p-2 bg-white space-y-2" },
+            e("legend", { className: "text-xs font-bold text-blue-900 px-1" }, "🔍 SEO (optional)"),
+            e("div", null,
+              e("label", { htmlFor: "meta-title", className: "text-xs font-semibold text-gray-700" }, `Meta Title (${newMetaTitle.length}/60)`),
+              e("input", { id: "meta-title", type: "text", value: newMetaTitle, onChange: (ev) => setNewMetaTitle(ev.target.value), placeholder: "खाली छोड़ें तो पोस्ट का Title लगेगा", className: "focus-ring w-full border p-2 rounded text-sm mt-1" })
+            ),
+            e("div", null,
+              e("label", { htmlFor: "meta-desc", className: "text-xs font-semibold text-gray-700" }, `Meta Description (${newMetaDesc.length}/160)`),
+              e("textarea", { id: "meta-desc", rows: 2, value: newMetaDesc, onChange: (ev) => setNewMetaDesc(ev.target.value), placeholder: "खाली छोड़ें तो Short Description लगेगा", className: "focus-ring w-full border p-2 rounded text-sm mt-1" })
+            )
+          ),
+          e("div", null,
+            e("label", { htmlFor: "schedule", className: "text-xs font-semibold text-gray-700" }, "⏰ Schedule (खाली = अभी publish)"),
+            e("div", { className: "flex gap-2 items-center mt-1" },
+              e("input", { id: "schedule", type: "datetime-local", value: newSchedule, onChange: (ev) => setNewSchedule(ev.target.value), className: "focus-ring flex-1 min-w-0 border p-2 rounded text-sm bg-white" }),
+              newSchedule && e("button", { type: "button", onClick: () => setNewSchedule(""), className: "focus-ring text-xs text-red-600 font-semibold underline" }, "हटाएं")
+            )
           ),
           e("div", { className: "grid grid-cols-3 gap-2 bg-white p-2 rounded border" },
             e("label", { className: "flex items-center gap-1.5 text-xs font-semibold text-gray-700 cursor-pointer" },
@@ -590,7 +977,7 @@ function App() {
           ),
           e("div", { className: "flex gap-2" },
             e("button", { type: "submit", disabled: publishing, className: "focus-ring flex-1 bg-green-600 hover:bg-green-700 disabled:opacity-60 text-white py-2 rounded text-sm font-semibold" },
-              publishing ? (editingId ? "Updating..." : "Publishing...") : (editingId ? "Update Post" : "Publish Post")
+              publishing ? (editingId ? "Updating..." : "Publishing...") : (editingId ? "Update Post" : (newSchedule && new Date(newSchedule).getTime() > Date.now() ? "⏰ Schedule Post" : "Publish Post"))
             ),
             editingId && e("button", { type: "button", onClick: resetForm, className: "focus-ring bg-gray-300 hover:bg-gray-400 text-gray-800 px-4 py-2 rounded text-sm font-semibold" }, "Cancel")
           )
@@ -599,7 +986,9 @@ function App() {
           e("h4", { className: "text-xs font-bold text-gray-600" }, `Existing Posts (${posts.length})`),
           posts.map((p) => e("div", { key: p.id, className: "flex justify-between items-center bg-white p-2 rounded border text-xs" },
             e("span", { className: "truncate flex-1 pr-2 font-medium" },
-              p.isPinned ? "📌 " : "", p.isFeatured ? "⭐ " : "", p.isDraft ? "🗑️(Draft) " : "", p.title
+              p.isPinned ? "📌 " : "", p.isFeatured ? "⭐ " : "", p.isDraft ? "🗑️(Draft) " : "",
+              isScheduled(p, clock) ? `⏰(${p.publishAt.toDate().toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}) ` : "",
+              p.title
             ),
             e("div", { className: "flex gap-1 shrink-0" },
               e("button", { onClick: () => startEdit(p), className: "focus-ring text-blue-600 bg-blue-50 border px-2 py-1 rounded font-semibold" }, "Edit"),
