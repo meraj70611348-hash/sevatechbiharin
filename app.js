@@ -107,6 +107,12 @@ function formatDate(d) {
   return d.toLocaleDateString("en-GB", { day: "2-digit", month: "long", year: "numeric" });
 }
 
+// Value for <input type="date"> from the Last Date text ("" if not a date).
+function toDateInput(text) {
+  const d = parseDateSafe(text);
+  return d ? toLocalInput(d.getTime()).slice(0, 10) : "";
+}
+
 // Value for <input type="datetime-local"> in the admin's own time zone.
 function toLocalInput(ms) {
   const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60000);
@@ -920,7 +926,12 @@ function App() {
             ),
             e("div", null,
               e("label", { htmlFor: "lastdate", className: "text-xs font-semibold text-gray-700" }, "Last Date (खाली छोड़ सकते हैं)"),
-              e("input", { id: "lastdate", type: "text", value: newDate, onChange: (ev) => setNewDate(ev.target.value), placeholder: "30 Sept 2026 (optional)", className: "focus-ring w-full border p-2 rounded text-sm mt-1 bg-white" })
+              e("input", { id: "lastdate", type: "text", value: newDate, onChange: (ev) => setNewDate(ev.target.value), placeholder: "30 Sept 2026 (optional)", className: "focus-ring w-full border p-2 rounded text-sm mt-1 bg-white" }),
+              e("input", {
+                type: "date", value: toDateInput(newDate), "aria-label": "कैलेंडर से अंतिम तिथि चुनें",
+                onChange: (ev) => setNewDate(ev.target.value ? formatDate(new Date(ev.target.value + "T00:00:00")) : ""),
+                className: "focus-ring w-full border p-2 rounded text-sm mt-1 bg-white"
+              })
             )
           ),
           e("div", null,
