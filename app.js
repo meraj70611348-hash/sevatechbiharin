@@ -268,6 +268,42 @@ function setSeo(title, description, url) {
   set('link[rel="canonical"]', "href", url);
 }
 
+// ---- Languages ----
+// The site is written in Hindi. Other languages open through Google Translate's
+// website translation (the old embeddable widget has been retired).
+const LANGUAGES = [
+  ["en", "English"], ["ur", "اردو (Urdu)"], ["bn", "বাংলা (Bengali)"], ["mai", "मैथिली (Maithili)"],
+  ["bho", "भोजपुरी (Bhojpuri)"], ["ne", "नेपाली (Nepali)"], ["sat", "ᱥᱟᱱᱛᱟᱲᱤ (Santali)"], ["pa", "ਪੰਜਾਬੀ (Punjabi)"],
+  ["gu", "ગુજરાતી (Gujarati)"], ["mr", "मराठी (Marathi)"], ["or", "ଓଡ଼ିଆ (Odia)"], ["as", "অসমীয়া (Assamese)"],
+  ["ta", "தமிழ் (Tamil)"], ["te", "తెలుగు (Telugu)"], ["kn", "ಕನ್ನಡ (Kannada)"], ["ml", "മലയാളം (Malayalam)"],
+  ["sa", "संस्कृत (Sanskrit)"], ["gom", "कोंकणी (Konkani)"], ["doi", "डोगरी (Dogri)"], ["mni-Mtei", "ꯃꯩꯇꯩꯂꯣꯟ (Manipuri)"],
+  ["sd", "سنڌي (Sindhi)"], ["ar", "العربية (Arabic)"], ["fr", "Français"], ["es", "Español"],
+  ["de", "Deutsch"], ["ru", "Русский"], ["zh-CN", "中文"], ["ja", "日本語"], ["ko", "한국어"]
+];
+
+function translatedUrl(lang, postId) {
+  const page = SITE_URL + (postId ? `?post=${encodeURIComponent(postId)}` : "");
+  if (lang === "hi") return page;
+  return `https://translate.google.com/translate?sl=auto&tl=${lang}&u=${encodeURIComponent(page)}`;
+}
+
+function LanguageMenu({ postId }) {
+  const onTranslatedPage = window.location.hostname.endsWith(".translate.goog");
+  const current = onTranslatedPage ? new URLSearchParams(window.location.search).get("_x_tr_tl") || "" : "";
+  return e("div", { className: "notranslate flex justify-end items-center gap-2", translate: "no" },
+    e("label", { htmlFor: "language", className: "text-xs font-semibold text-gray-600" }, "🌐 भाषा / Language:"),
+    e("select", {
+      id: "language", value: current,
+      onChange: (ev) => { if (ev.target.value) window.location.assign(translatedUrl(ev.target.value, postId)); },
+      className: "focus-ring border rounded px-2 py-1 text-xs bg-white"
+    },
+      e("option", { value: "" }, onTranslatedPage ? "भाषा चुनें" : "हिंदी"),
+      onTranslatedPage && e("option", { value: "hi" }, "हिंदी (मूल)"),
+      LANGUAGES.map(([code, name]) => e("option", { key: code, value: code }, name))
+    )
+  );
+}
+
 function App() {
   const [posts, setPosts] = useState([]);
   const [postsLoading, setPostsLoading] = useState(true);
@@ -630,6 +666,7 @@ function App() {
     ),
 
     e("main", { className: "max-w-4xl mx-auto px-4 py-6 flex-1 w-full space-y-6" },
+      view !== "admin" && e(LanguageMenu, { postId: view === "post" ? openPostId : null }),
       view === "post" ? PostPage() :
       view === "admin" ? AdminPanel() :
       view === "about" ? InfoPage("ℹ️ About Us — SevaTechBihar के बारे में", ABOUT_TEXT) :
